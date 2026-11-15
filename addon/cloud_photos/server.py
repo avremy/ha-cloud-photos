@@ -42,6 +42,8 @@ import threading
 from urllib.parse import urlparse
 
 from . import __version__
+from . import accounts as accounts_mod
+from . import notify
 from .providers import icloud as icloud_provider
 from .deploy import deploy as deploy_assets
 from .jobs import generate_image_list as gen_list
@@ -57,6 +59,11 @@ SYNC_LOG      = os.path.join(WWW_DEPLOY_DIR, "sync.log")
 COOKIE_DIR    = "/config/.icloudpd_config"
 STATIC_DIR    = "/opt/static"
 
+# Post an "expires soon" HA notification this many days before the iCloud
+# session lapses, and re-check auth state on this interval between syncs.
+AUTH_WARN_DAYS      = 5
+AUTH_CHECK_INTERVAL = 12 * 3600
+
 # Back-compat alias — many call sites still refer to "the slideshow dir" but
 # we now stash photos under /config/www/cloud_photos/photos.
 SLIDESHOW_DIR = PHOTOS_DIR
@@ -65,6 +72,29 @@ RESET_KEEP = set()  # photos dir only holds photos; nothing to keep on reset
 
 def env(k, d=""):
     return os.environ.get(k, d)
+
+# ---- accounts -------------------------------------------------------------
+# Loaded once at boot and refreshed whenever a job starts, so editing the
+# add-on options and restarting is enough to add a second person.
+ACCOUNTS = []
+
+def reload_accounts():
+    global ACCOUNTS
+    try:
+        ACCOUNTS = accounts_mod.load()
+    except Exception as e:
+        log(f"!! could not load accounts: {e}")
+        ACCOUNTS = []
+    return ACCOUNTS
+
+def accounts_summary():
+    out = []
+    for a in ACCOUNTS:
+        d = a.as_dict(icloud_provider.session_cookie_present(COOKIE_DIR, a.username))
+        exp = icloud_provider.session_expiry(COOKIE_DIR, a.username)
+        d["session_expires_at"] = exp.isoformat() if exp else None
+        out.append(d)
+    return out
 
 _log_lock     = threading.Lock()
 _job_lock     = threading.Lock()
@@ -102,26 +132,32 @@ def _run_log(cmd, env_=None):
     return proc.returncode
 
 def cleanup_videos():
+    """Drop videos anywhere under the photos root (each account has its own
+    subdirectory now, so this has to walk rather than list)."""
     n = 0
     if not os.path.isdir(PHOTOS_DIR):
         return
-    for f in os.listdir(PHOTOS_DIR):
-        if f.lower().endswith((".mov", ".mp4", ".m4v")):
-            try: os.remove(os.path.join(PHOTOS_DIR, f)); n += 1
-            except OSError: pass
+    for root, _dirs, files in os.walk(PHOTOS_DIR):
+        for f in files:
+            if f.lower().endswith((".mov", ".mp4", ".m4v")):
+                try: os.remove(os.path.join(root, f)); n += 1
+                except OSError: pass
     if n: log(f"cleaned up {n} video file(s)")
 
 def regenerate_image_list():
     """Scan PHOTOS_DIR, refresh thumbnails, write IMAGE_LIST. Returns rc."""
-    return gen_list.run(PHOTOS_DIR, IMAGE_LIST, synclog)
+    return gen_list.run(PHOTOS_DIR, IMAGE_LIST, synclog, accounts=ACCOUNTS)
 
-def wipe_slideshow_files():
+def wipe_slideshow_files(account=None):
+    """Delete downloaded photos. Scoped to one account when given, so a reset
+    for one person does not throw away the other's photos."""
     n = 0
-    if not os.path.isdir(PHOTOS_DIR):
+    target = account.photos_dir(PHOTOS_DIR) if account else PHOTOS_DIR
+    if not os.path.isdir(target):
         return
-    for f in os.listdir(PHOTOS_DIR):
+    for f in os.listdir(target):
         if f in RESET_KEEP: continue
-        p = os.path.join(PHOTOS_DIR, f)
+        p = os.path.join(target, f)
         try:
             if os.path.isfile(p) or os.path.islink(p): os.unlink(p); n += 1
             elif os.path.isdir(p): shutil.rmtree(p); n += 1
@@ -129,7 +165,85 @@ def wipe_slideshow_files():
             log(f"!! couldn't delete {p}: {e}")
     log(f"wiped {n} file(s)")
 
+# ---- auth state -> HA notifications ---------------------------------------
+
+def check_auth(account, rc=None):
+    """Raise, update or clear the HA notification for one account.
+
+    `rc` is that account's sync return code if we just synced it, or None
+    for a periodic/boot check. Never raises.
+    """
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        have_cookie = icloud_provider.session_cookie_present(COOKIE_DIR, account.username)
+        expires = icloud_provider.session_expiry(COOKIE_DIR, account.username)
+        if (rc == icloud_provider.RC_AUTH_REQUIRED or not have_cookie
+                or (expires and expires <= now)):
+            notify.auth_expired(account, log)
+            return
+        if expires:
+            days_left = (expires - now).days
+            if days_left < AUTH_WARN_DAYS:
+                notify.auth_expiring(account, expires, days_left, log)
+                return
+        if rc in (0, None):
+            notify.auth_ok(account, log)
+    except Exception as e:
+        log(f"!! check_auth {account.username}: {e}")
+
+
+def check_auth_all():
+    for a in ACCOUNTS:
+        check_auth(a)
+
+
+def _auth_check_loop():
+    while True:
+        check_auth_all()
+        threading.Event().wait(AUTH_CHECK_INTERVAL)
+
+
+def _on_auth_done(username, state):
+    """After an interactive re-auth succeeds, clear the notification and
+    pull the photos that piled up while the session was expired."""
+    if state != "success":
+        return
+    account = accounts_mod.find(ACCOUNTS, username) if username else None
+    if account:
+        notify.auth_ok(account, log)
+    log("[auth] success — starting a sync")
+    threading.Thread(target=run_sync_job, daemon=True, name="sync-after-auth").start()
+
 # ---- job runners ----------------------------------------------------------
+
+def sync_all_accounts():
+    """Sync every configured account in turn, into its own subdirectory.
+
+    Accounts are independent: one with an expired cookie logs an error and is
+    skipped rather than aborting the run, so one person needing to re-auth
+    never blocks the other's photos from updating. Returns the worst
+    (highest) return code seen, 0 if everything succeeded.
+    """
+    reload_accounts()
+    if not ACCOUNTS:
+        synclog("ERROR: no accounts configured — add one in the add-on options")
+        return 2
+    worst = 0
+    for a in ACCOUNTS:
+        synclog(f"--- {a.username} (album: {a.album}) ---")
+        log(f"sync: {a.username} -> photos/{a.slug}")
+        try:
+            rc = icloud_provider.sync(a, PHOTOS_DIR, COOKIE_DIR, synclog)
+        except Exception as e:
+            synclog(f"ERROR: {a.username}: {e}")
+            log(f"!! sync {a.username} failed: {e}")
+            rc = 1
+        if rc:
+            synclog(f"--- {a.username} finished with rc={rc} ---")
+        check_auth(a, rc)
+        worst = max(worst, rc)
+    return worst
+
 
 def run_sync_job():
     if not _job_lock.acquire(blocking=False):
@@ -140,11 +254,11 @@ def run_sync_job():
         synclog(f"Sync started: {datetime.datetime.now()}")
         synclog("=" * 42)
         log("=== SYNC started ===")
-        rc = icloud_provider.sync(SLIDESHOW_DIR, COOKIE_DIR, synclog)
+        rc = sync_all_accounts()
         cleanup_videos()
         regenerate_image_list()
-        synclog(f"Sync completed (icloudpd rc={rc}): {datetime.datetime.now()}\n")
-        log(f"=== SYNC completed (icloudpd rc={rc}) ===")
+        synclog(f"Sync completed (worst rc={rc}): {datetime.datetime.now()}\n")
+        log(f"=== SYNC completed (worst rc={rc}) ===")
     except Exception as e:
         log(f"!! sync ERROR: {e}"); synclog(f"ERROR: {e}")
     finally:
@@ -160,11 +274,11 @@ def run_reset_job():
         synclog("=" * 42)
         log("=== RESET started ===")
         wipe_slideshow_files()
-        rc = icloud_provider.sync(SLIDESHOW_DIR, COOKIE_DIR, synclog)
+        rc = sync_all_accounts()
         cleanup_videos()
         regenerate_image_list()
-        synclog(f"Full reset completed (icloudpd rc={rc}): {datetime.datetime.now()}\n")
-        log(f"=== RESET completed (icloudpd rc={rc}) ===")
+        synclog(f"Full reset completed (worst rc={rc}): {datetime.datetime.now()}\n")
+        log(f"=== RESET completed (worst rc={rc}) ===")
     except Exception as e:
         log(f"!! reset ERROR: {e}"); synclog(f"ERROR: {e}")
     finally:
@@ -225,7 +339,7 @@ def last_sync_status():
     last_end_rc = None
     for i in range(len(lines) - 1, -1, -1):
         l = lines[i]
-        if last_end_idx == -1 and ("completed" in l.lower() and "icloudpd rc=" in l):
+        if last_end_idx == -1 and ("completed" in l.lower() and "rc=" in l):
             last_end_idx = i
             try:
                 last_end_rc = int(l.split("rc=", 1)[1].split(")", 1)[0])
@@ -381,20 +495,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(200, {"lines": [], "total_lines": 0, "running_job": _job_running})
             return
         if path == "/health":
+            accts = accounts_summary()
             self._json(200, {
                 "ok": True, "service": "cloud-photos", "version": __version__,
                 "running_job": _job_running,
-                "icloud_user_set": bool(env("ICLOUD_USERNAME")),
-                "session_cookie_present": icloud_provider.session_cookie_present(COOKIE_DIR),
+                "accounts": accts,
+                "icloud_user_set": bool(accts),
+                # Legacy single-account keys, kept so an older cached UI or a
+                # dashboard template does not break on upgrade.
+                "session_cookie_present": all(a["session_cookie_present"] for a in accts) if accts else False,
                 "auth_state": icloud_provider.AUTH.state,
+                "auth_username": icloud_provider.AUTH.username,
                 "icloudpd_webui_alive": icloud_provider.icloudpd_webui_alive(),
             }); return
+        if path == "/accounts":
+            self._json(200, {"accounts": accounts_summary()}); return
         if path == "/auth/status":
             self._json(200, icloud_provider.auth_status(COOKIE_DIR)); return
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
         path = urlparse(self.path).path
+        self._body_cache = None
         if path.startswith(PROXY_PREFIX):
             proxy_to_icloudpd(self, "POST"); return
         if path in JOBS:
@@ -404,12 +526,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
             threading.Thread(target=fn, daemon=True, name=name).start()
             self._json(202, {"status": "accepted", "command": name}); return
         if path == "/auth/start":
-            ok, msg = icloud_provider.start_auth(SLIDESHOW_DIR, COOKIE_DIR, log)
-            self._json(202 if ok else 409, {"ok": ok, "msg": msg, **icloud_provider.auth_status(COOKIE_DIR)}); return
+            reload_accounts()
+            ident = self._req_param("account") or self._req_param("username")
+            if ident:
+                account = accounts_mod.find(ACCOUNTS, ident)
+            elif len(ACCOUNTS) == 1:
+                account = ACCOUNTS[0]   # unambiguous, no need to name it
+            else:
+                account = None
+            if account is None:
+                self._json(400, {
+                    "ok": False,
+                    "msg": "unknown_account" if ident else "account_required",
+                    "accounts": accounts_summary(),
+                }); return
+            ok, msg = icloud_provider.start_auth(account, PHOTOS_DIR, COOKIE_DIR, log,
+                                                 on_done=_on_auth_done)
+            self._json(202 if ok else 409, {
+                "ok": ok, "msg": msg, "account": account.as_dict(),
+                **icloud_provider.auth_status(COOKIE_DIR, account.username),
+            }); return
         if path == "/auth/cancel":
             ok, msg = icloud_provider.cancel_auth(log)
             self._json(200, {"ok": ok, "msg": msg, **icloud_provider.auth_status(COOKIE_DIR)}); return
         self._json(404, {"error": "not found"})
+
+    def _req_param(self, key):
+        """Read a parameter from the query string or a JSON body.
+
+        The admin UI posts JSON; curl users tend to reach for a query string.
+        Accept both so `POST /auth/start?account=<slug>` works from a shell.
+        """
+        from urllib.parse import parse_qs
+        q = parse_qs(urlparse(self.path).query)
+        if key in q and q[key]:
+            return q[key][0]
+        if getattr(self, "_body_cache", None) is None:
+            raw = b""
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if 0 < n <= 65536:
+                    raw = self.rfile.read(n)
+            except (ValueError, OSError):
+                raw = b""
+            try:
+                self._body_cache = json.loads(raw.decode("utf-8")) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                self._body_cache = {}
+        body = self._body_cache
+        return body.get(key) if isinstance(body, dict) else None
 
     def _serve_static(self, rel):
         if ".." in rel or rel.startswith("/"):
@@ -455,8 +620,17 @@ def _serve(addr, label):
 def main():
     os.makedirs(os.path.dirname(LOGFILE), exist_ok=True)
     log(f"booting v{__version__}")
-    log(f"icloud user={env('ICLOUD_USERNAME') or 'MISSING'} album={env('ICLOUD_ALBUM','Slideshow')}")
-    log(f"session cookie present: {icloud_provider.session_cookie_present(COOKIE_DIR)}")
+    reload_accounts()
+    if not ACCOUNTS:
+        log("!! no accounts configured — set `accounts` in the add-on options")
+    for a in ACCOUNTS:
+        have = icloud_provider.session_cookie_present(COOKIE_DIR, a.username)
+        exp = icloud_provider.session_expiry(COOKIE_DIR, a.username)
+        exp_s = f"{exp:%Y-%m-%d %H:%M}Z" if exp else "unknown"
+        log(f"account {a.username} album={a.album!r} dir=photos/{a.slug} "
+            f"cookie={'present' if have else 'MISSING'} session_expires={exp_s}")
+
+    threading.Thread(target=_auth_check_loop, daemon=True, name="auth-check").start()
 
     # Deploy bundled web assets to HA's /local/cloud_photos/ so the frontend
     # can serve them via a stable URL. See cloud_photos.deploy.

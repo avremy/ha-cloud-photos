@@ -79,18 +79,42 @@ def _convert_heic(photos_dir, log):
         log(f"[gen] converted {n} HEIC -> JPG")
 
 
-def _thumb_path(full_path):
-    base, _ = os.path.splitext(full_path)
-    return base + THUMB_SUFFIX
+def _thumb_name(name):
+    """Default thumb filename for an original: `<stem>_thumb.jpg`."""
+    return os.path.splitext(name)[0] + THUMB_SUFFIX
+
+
+def _resolve_thumb_names(names):
+    """Map each original filename -> a unique thumb filename.
+
+    Stripping the extension is not injective: `IMG_1.jpg` and `IMG_1.JPG` are
+    distinct files on a case-sensitive filesystem but both reduce to
+    `IMG_1_thumb.jpg`. They would then share a single thumbnail, and the mtime
+    freshness check would let the second photo silently adopt the first one's
+    image. Where a plain name is contested, fold the extension into the stem;
+    uncontested names keep the plain form so existing thumbnails stay valid.
+    """
+    claimed = {}
+    for name in names:
+        claimed.setdefault(_thumb_name(name), []).append(name)
+
+    resolved = {}
+    for thumb, owners in claimed.items():
+        if len(owners) == 1:
+            resolved[owners[0]] = thumb
+            continue
+        for name in owners:
+            stem, ext = os.path.splitext(name)
+            resolved[name] = "{}_{}{}".format(stem, ext.lstrip("."), THUMB_SUFFIX)
+    return resolved
 
 
 def _is_thumb(name):
     return name.lower().endswith(THUMB_SUFFIX)
 
 
-def _ensure_thumb(full_path, log):
+def _ensure_thumb(full_path, thumb, log):
     """Create the thumb if missing or stale. Returns True if a thumb now exists."""
-    thumb = _thumb_path(full_path)
     try:
         if os.path.exists(thumb) and os.path.getmtime(thumb) >= os.path.getmtime(full_path):
             return True
@@ -114,8 +138,78 @@ def _ensure_thumb(full_path, log):
         return False
 
 
-def run(photos_dir=PHOTOS_DIR_DEFAULT, list_path=LIST_PATH_DEFAULT, log=print):
-    """Generate `_image_list.json`. Returns 0 on success, non-zero on failure."""
+def _owner_dirs(photos_dir):
+    """Immediate subdirectories of the photos root, one per account slug.
+
+    Loose files at the root are also returned, under the empty slug. Those
+    only exist on installs that predate the per-account layout; they still
+    get listed so an incomplete migration degrades to "photos show up
+    unattributed" rather than "photos vanish".
+    """
+    dirs = []
+    if any(
+        not _is_thumb(n) and n.lower().endswith(IMAGE_EXTS)
+        and os.path.isfile(os.path.join(photos_dir, n))
+        for n in os.listdir(photos_dir)
+    ):
+        dirs.append(("", photos_dir))
+    for name in sorted(os.listdir(photos_dir)):
+        full = os.path.join(photos_dir, name)
+        if os.path.isdir(full) and not name.startswith("."):
+            dirs.append((name, full))
+    return dirs
+
+
+def _scan_dir(slug, dir_path, owner_label, have_pillow, log):
+    """Build entries for one account directory."""
+    if have_pillow:
+        _convert_heic(dir_path, log)
+
+    originals = [
+        name for name in sorted(os.listdir(dir_path))
+        if not _is_thumb(name)
+        and name.lower().endswith(IMAGE_EXTS)
+        and os.path.isfile(os.path.join(dir_path, name))
+    ]
+    thumb_names = _resolve_thumb_names(originals)
+
+    # URLs keep the slug segment so two accounts can hold identically named
+    # files (IMG_0001.JPG off two different phones) without colliding.
+    url_base = f"{URL_PREFIX}/{slug}" if slug else URL_PREFIX
+
+    entries = []
+    for name in originals:
+        full = os.path.join(dir_path, name)
+        try:
+            mtime = os.path.getmtime(full)
+        except OSError:
+            continue
+        thumb_name = thumb_names[name]
+        thumb_ok = (
+            _ensure_thumb(full, os.path.join(dir_path, thumb_name), log)
+            if have_pillow else False
+        )
+        entries.append({
+            "name":  name,
+            "full":  f"{url_base}/{name}",
+            "thumb": f"{url_base}/{thumb_name}" if thumb_ok else f"{url_base}/{name}",
+            "mtime": mtime,
+            "iso":   datetime.datetime.fromtimestamp(mtime).isoformat(timespec="seconds"),
+            "group": datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m"),
+            "owner": slug,
+            "owner_label": owner_label,
+        })
+    return entries
+
+
+def run(photos_dir=PHOTOS_DIR_DEFAULT, list_path=LIST_PATH_DEFAULT, log=print,
+        accounts=None):
+    """Generate `_image_list.json` across every account. Returns 0 on success.
+
+    Photos live in `photos_dir/<slug>/`. Entries from all accounts are merged
+    into one list sorted newest-first, each tagged with `owner`/`owner_label`
+    so the gallery and slideshow can attribute them.
+    """
     if not os.path.isdir(photos_dir):
         log(f"[gen] !! photos_dir missing: {photos_dir}")
         return 2
@@ -123,31 +217,20 @@ def run(photos_dir=PHOTOS_DIR_DEFAULT, list_path=LIST_PATH_DEFAULT, log=print):
     have_pillow = _ensure_pillow(log)
     if have_pillow:
         _ensure_heif(log)
-        _convert_heic(photos_dir, log)
+
+    labels = {a.slug: a.label for a in (accounts or [])}
 
     entries = []
-    for name in sorted(os.listdir(photos_dir)):
-        if _is_thumb(name):
-            continue
-        if not name.lower().endswith(IMAGE_EXTS):
-            continue
-        full = os.path.join(photos_dir, name)
-        if not os.path.isfile(full):
-            continue
-        try:
-            mtime = os.path.getmtime(full)
-        except OSError:
-            continue
-        thumb_ok = _ensure_thumb(full, log) if have_pillow else False
-        thumb_name = os.path.splitext(name)[0] + THUMB_SUFFIX
-        entries.append({
-            "name":  name,
-            "full":  f"{URL_PREFIX}/{name}",
-            "thumb": f"{URL_PREFIX}/{thumb_name}" if thumb_ok else f"{URL_PREFIX}/{name}",
-            "mtime": mtime,
-            "iso":   datetime.datetime.fromtimestamp(mtime).isoformat(timespec="seconds"),
-            "group": datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m"),
-        })
+    per_owner = {}
+    for slug, dir_path in _owner_dirs(photos_dir):
+        # Unknown slugs (an account removed from config, or the pre-migration
+        # root) still render; we just fall back to a readable label instead of
+        # dropping the photos.
+        owner_label = labels.get(slug) or (slug.replace("_", " ") if slug else "unknown")
+        found = _scan_dir(slug, dir_path, owner_label, have_pillow, log)
+        if found or slug in labels:
+            per_owner[slug or "(root)"] = len(found)
+        entries.extend(found)
 
     # Newest first.
     entries.sort(key=lambda e: e["mtime"], reverse=True)
@@ -156,9 +239,13 @@ def run(photos_dir=PHOTOS_DIR_DEFAULT, list_path=LIST_PATH_DEFAULT, log=print):
     # of URL strings. Keep that key for the slideshow, add `photos` for the
     # new gallery.
     payload = {
-        "version":   2,
+        "version":   3,
         "generated": datetime.datetime.now().isoformat(timespec="seconds"),
         "count":     len(entries),
+        "owners":    [
+            {"slug": s, "label": labels.get(s) or s.replace("_", " "), "count": n}
+            for s, n in sorted(per_owner.items(), key=lambda kv: -kv[1])
+        ],
         "images":    [e["full"] for e in entries],
         "photos":    entries,
     }
@@ -168,14 +255,22 @@ def run(photos_dir=PHOTOS_DIR_DEFAULT, list_path=LIST_PATH_DEFAULT, log=print):
     with open(tmp, "w") as f:
         json.dump(payload, f, indent=2)
     os.replace(tmp, list_path)
-    log(f"[gen] wrote {len(entries)} entries to {list_path}")
+    summary = ", ".join(f"{s}={n}" for s, n in per_owner.items()) or "no accounts"
+    log(f"[gen] wrote {len(entries)} entries to {list_path} ({summary})")
     return 0
 
 
 def main(argv):
     photos = argv[1] if len(argv) > 1 else PHOTOS_DIR_DEFAULT
     listp  = argv[2] if len(argv) > 2 else LIST_PATH_DEFAULT
-    return run(photos, listp, log=print)
+    # Load accounts so an ad-hoc run still attributes photos correctly; a bare
+    # run outside the add-on (no options.json) just yields slug-derived labels.
+    try:
+        from ..accounts import load as load_accounts
+        accts = load_accounts()
+    except Exception:
+        accts = []
+    return run(photos, listp, log=print, accounts=accts)
 
 
 if __name__ == "__main__":

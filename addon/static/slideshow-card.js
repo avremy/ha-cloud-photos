@@ -1,7 +1,11 @@
-// cloud_photos slideshow card — version: 9
+// cloud_photos slideshow card — version: 10
 // Served by HA from /local/cloud_photos/slideshow-card.js (deployed by the
 // add-on at startup). Register as a Lovelace resource with cache buster ?v=1
 // (the URL itself is new at cutover; the cache buster restarts at 1).
+// v10: multi-account. Reads `photos` when present so each slide can be
+// attributed to the account that contributed it (shown bottom-left, mirroring
+// the clock). Falls back to the flat `images` list when the add-on predates
+// per-account support, and hides attribution entirely with only one account.
 // v9: image list JSON now exposes both `images` (back-compat flat URLs) and
 // `photos` (rich entries with full/thumb/mtime). We continue to read `images`
 // for the slideshow — full-screen display doesn't benefit from thumbnails.
@@ -15,6 +19,8 @@ class SlideshowCard extends HTMLElement {
     this._returnPath = config.return_path || '/dashboard-test/0';
     this._galleryUrl = config.gallery_url || '/slideshow/gallery';
     this._images = [];
+    this._byUrl = {};        // url -> rich photo entry (owner, iso, …)
+    this._multiOwner = false;
     this._currentIndex = 0;
     this._useA = true;
     this._paused = false;
@@ -104,6 +110,16 @@ class SlideshowCard extends HTMLElement {
           max-width: 80%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
           text-align: center;
         }
+        .owner {
+          position: absolute; bottom: 28px; left: 32px;
+          color: rgba(255,255,255,0.65); font-family: -apple-system, sans-serif;
+          font-size: 1.05em; font-weight: 300; letter-spacing: 1px;
+          text-shadow: 0 2px 8px rgba(0,0,0,0.8);
+          pointer-events: none; z-index: 10;
+          opacity: 0; transition: opacity 0.6s ease;
+          max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .owner.visible { opacity: 1; }
         .tap-zone {
           position: absolute; top: 0; left: 80px; right: 80px; bottom: 0;
           z-index: 15; cursor: pointer;
@@ -128,6 +144,8 @@ class SlideshowCard extends HTMLElement {
         <button class="btn btn-pause" id="btnPause">❚❚</button>
         <div class="counter" id="counter"></div>
       </div>
+
+      <div class="owner" id="owner"></div>
 
       <div class="clock">
         <div id="time"></div>
@@ -231,6 +249,17 @@ class SlideshowCard extends HTMLElement {
     this._currentUrl = url;
     this._updateCounter();
     this._updateFilename();
+    this._updateOwner();
+  }
+
+  _updateOwner() {
+    const el = this.shadowRoot.getElementById('owner');
+    if (!el) return;
+    // Attribution only earns screen space once a second account contributes.
+    const photo = this._multiOwner ? this._byUrl[this._currentUrl] : null;
+    const label = photo && photo.owner_label;
+    el.textContent = label || '';
+    el.classList.toggle('visible', Boolean(label));
   }
 
   _updateFilename() {
@@ -253,8 +282,22 @@ class SlideshowCard extends HTMLElement {
     try {
       const r = await fetch(this._imageListUrl + '?t=' + Date.now());
       const data = await r.json();
-      if (data.images && data.images.length > 0) {
+      // Prefer the rich `photos` entries (v3+ list) so slides can be
+      // attributed; fall back to the flat `images` array on older add-ons.
+      const photos = Array.isArray(data.photos) ? data.photos : null;
+      if (photos && photos.length > 0) {
+        this._byUrl = {};
+        for (const p of photos) this._byUrl[p.full] = p;
+        this._multiOwner = new Set(
+          photos.map(p => p.owner || '').filter(Boolean)
+        ).size > 1;
+        this._images = photos.map(p => p.full);
+      } else if (data.images && data.images.length > 0) {
+        this._byUrl = {};
+        this._multiOwner = false;
         this._images = data.images;
+      }
+      if (this._images.length > 0) {
         for (let i = this._images.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [this._images[i], this._images[j]] = [this._images[j], this._images[i]];

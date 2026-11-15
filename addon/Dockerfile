@@ -16,6 +16,11 @@ RUN apk add --no-cache \
         pillow-heif \
     && apk del .build-deps
 
+# The pip-from-git install of icloudpd omits the web server package data
+# (server/templates and server/static), so the MFA web UI 500s with
+# TemplateNotFound. Restore them from the v1.32.2 source tree.
+COPY icloudpd_server/ /usr/lib/python3.12/site-packages/icloudpd/server/
+
 # Apply PR #1325 patch to pyicloud_ipd/sms.py
 COPY cloud_photos/providers/icloud/patch_sms.py /tmp/patch_sms.py
 RUN python3 /tmp/patch_sms.py && rm /tmp/patch_sms.py

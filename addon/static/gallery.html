@@ -98,6 +98,26 @@
   }
   .tile img.loaded { opacity: 1; }
   .tile:hover img { transform: scale(1.05); }
+  /* Attribution badge — only rendered when more than one account contributes,
+     so a single-account install looks exactly as it did before. */
+  .owner-badge {
+    position: absolute; left: 4px; bottom: 4px;
+    max-width: calc(100% - 8px);
+    padding: 2px 7px; border-radius: 999px;
+    background: rgba(0,0,0,.62); color: #fff;
+    font-size: 11px; line-height: 1.5; font-weight: 500;
+    letter-spacing: .01em;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    pointer-events: none;
+    backdrop-filter: blur(2px);
+  }
+  .pswp__owner-caption {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
+    color: #fff; font-size: 13px; text-align: center;
+    background: linear-gradient(transparent, rgba(0,0,0,.55));
+    pointer-events: none;
+  }
   .empty {
     text-align: center;
     padding: 80px 20px;
@@ -206,6 +226,11 @@ async function render(data) {
   }
   emptyEl.style.display = 'none';
 
+  // Attribution is only meaningful once a second account is contributing.
+  const multiOwner = new Set(
+    photos.map(p => p.owner || '').filter(Boolean)
+  ).size > 1;
+
   const groups = bucketByMonth(photos);
   const psItems = []; // PhotoSwipe data source, sequential across all groups
   let idx = 0;
@@ -232,6 +257,14 @@ async function render(data) {
       img.src = p.thumb;
       img.addEventListener('load', () => img.classList.add('loaded'));
       a.appendChild(img);
+
+      if (multiOwner && p.owner_label) {
+        const badge = document.createElement('span');
+        badge.className = 'owner-badge';
+        badge.textContent = p.owner_label;
+        a.appendChild(badge);
+      }
+
       grid.appendChild(a);
 
       psItems.push({
@@ -260,6 +293,30 @@ async function render(data) {
     showHideAnimationType: 'fade',
     bgOpacity: 0.95,
     paddingFn: () => ({ top: 30, bottom: 30, left: 0, right: 0 }),
+  });
+
+  // Attribution caption inside the lightbox.
+  lightbox.on('uiRegister', () => {
+    lightbox.pswp.ui.registerElement({
+      name: 'owner-caption',
+      order: 9,
+      isButton: false,
+      appendTo: 'root',
+      html: '',
+      onInit: (el, pswp) => {
+        el.className = 'pswp__owner-caption';
+        const update = () => {
+          const cur = pswp.currSlide && pswp.currSlide.data;
+          const photo = cur && cur._photo;
+          if (!photo) { el.textContent = ''; return; }
+          const when = photo.iso ? new Date(photo.iso).toLocaleDateString() : '';
+          const who = multiOwner && photo.owner_label ? photo.owner_label : '';
+          el.textContent = [who, when].filter(Boolean).join(' · ');
+        };
+        pswp.on('change', update);
+        update();
+      },
+    });
   });
 
   // Resolve real image dimensions on the fly — PhotoSwipe calls itemData() for
