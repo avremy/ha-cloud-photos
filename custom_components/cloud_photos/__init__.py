@@ -18,10 +18,6 @@ import os
 from dataclasses import dataclass
 
 from homeassistant.components.frontend import add_extra_js_url
-from homeassistant.components.hassio import (
-    async_get_addon_info,
-    async_get_addons_info,
-)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -30,7 +26,6 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .addon_api import AddonAPI, AddonUnreachable
 from .const import (
-    ADDON_SLUG,
     DOMAIN,
     SERVICE_REGENERATE_THUMBNAILS,
     SERVICE_RESET_SLIDESHOW,
@@ -40,6 +35,7 @@ from .const import (
     WWW_DEPLOY_DIR,
 )
 from .dashboard import inject_badge, remove_badge
+from .supervisor import async_find_addon
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,30 +59,8 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 
 async def _discover_addon(hass: HomeAssistant) -> dict | None:
-    """Find the Cloud Photos add-on in Supervisor's addon list.
-
-    Local add-ons get a "local_" prefix; repo-installed add-ons get a hash
-    prefix. We match on slug suffix.
-    """
-    try:
-        addons = await async_get_addons_info(hass)
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.error("Could not query Supervisor for add-ons: %s", err)
-        return None
-    if not addons:
-        return None
-    for slug, info in addons.items():
-        if slug == ADDON_SLUG or slug.endswith(f"_{ADDON_SLUG}"):
-            # `async_get_addon_info` returns richer info (hostname, ingress_url, etc.)
-            try:
-                detail = await async_get_addon_info(hass, slug)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning(
-                    "Found add-on %s but couldn't fetch details: %s", slug, err
-                )
-                detail = info if isinstance(info, dict) else {}
-            return {"slug": slug, "info": info, "detail": detail or {}}
-    return None
+    """Find the Cloud Photos add-on in Supervisor (see supervisor.py)."""
+    return await async_find_addon(hass)
 
 
 async def _register_frontend_resources(hass: HomeAssistant, version: str) -> None:
@@ -196,13 +170,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
     slug = discovered["slug"]
-    detail = discovered["detail"]
-    hostname = detail.get("hostname") if isinstance(detail, dict) else None
-    version = (
-        detail.get("version")
-        if isinstance(detail, dict)
-        else None
-    ) or "0.0.0"
+    hostname = discovered["hostname"]
+    version = discovered["version"] or "0.0.0"
 
     session = async_get_clientsession(hass)
     api = AddonAPI(session, hostname=hostname)

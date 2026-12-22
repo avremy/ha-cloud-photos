@@ -14,27 +14,12 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.components.hassio import async_get_addons_info
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 
-from .const import ADDON_SLUG, DOMAIN
+from .const import DOMAIN
+from .supervisor import async_find_addon
 
 _LOGGER = logging.getLogger(__name__)
-
-
-async def _find_addon(hass) -> dict | None:
-    """Return Supervisor info for the cloud_photos add-on, or None."""
-    try:
-        addons = await async_get_addons_info(hass)
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("Could not query Supervisor addons: %s", err)
-        return None
-    if not addons:
-        return None
-    for slug, info in addons.items():
-        if slug == ADDON_SLUG or slug.endswith(f"_{ADDON_SLUG}"):
-            return {"slug": slug, "info": info}
-    return None
 
 
 class CloudPhotosConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -50,14 +35,11 @@ class CloudPhotosConfigFlow(ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(DOMAIN)
         self._abort_if_unique_id_configured()
 
-        addon = await _find_addon(self.hass)
+        addon = await async_find_addon(self.hass)
         if addon is None:
             return self.async_abort(reason="addon_not_installed")
 
-        addon_state = ""
-        info = addon.get("info") or {}
-        if isinstance(info, dict):
-            addon_state = info.get("state") or ""
+        addon_state = addon.get("state") or ""
 
         if user_input is not None:
             return self.async_create_entry(
