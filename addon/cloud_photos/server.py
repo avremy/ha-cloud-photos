@@ -366,6 +366,16 @@ def last_sync_status():
     if errors:
         out["error"] = errors[-1]
 
+    # sync.log stamps are naive local time (container TZ = HA's timezone);
+    # send them with their UTC offset so consumers don't have to guess.
+    for k in ("started_at", "finished_at"):
+        if out[k]:
+            try:
+                out[k] = (datetime.datetime.fromisoformat(out[k].replace(" ", "T"))
+                          .astimezone().isoformat(timespec="seconds"))
+            except ValueError:
+                pass
+
     if _job_running:
         out["status"] = "running"
     elif last_end_idx == -1:

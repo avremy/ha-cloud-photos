@@ -174,7 +174,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     version = discovered["version"] or "0.0.0"
 
     session = async_get_clientsession(hass)
-    api = AddonAPI(session, hostname=hostname)
+    runtime: CloudPhotosRuntime | None = None
+
+    async def _rediscover() -> str | None:
+        found = await async_find_addon(hass)
+        if found is None:
+            return None
+        if runtime is not None:
+            runtime.addon_slug = found["slug"]
+            runtime.addon_hostname = found["hostname"]
+        return found["hostname"]
+
+    api = AddonAPI(session, hostname=hostname, rediscover=_rediscover)
 
     # Cheap liveness probe — avoid blowing up setup if the add-on is still
     # starting; the sensors will recover on their first poll.

@@ -18,6 +18,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
@@ -80,10 +81,10 @@ async def async_setup_entry(
 def _parse_ts(value: str | None) -> datetime.datetime | None:
     """Parse an ISO-ish timestamp from the add-on into a tz-aware datetime.
 
-    The add-on emits naive `datetime.now().isoformat(timespec='seconds')`
-    timestamps in the host timezone. We treat them as UTC for the timestamp
-    sensor (HA will display in local) — if precision matters, the user can
-    look at sync.log directly.
+    Add-on >= 0.4.4 sends an explicit UTC offset. Older ones send naive
+    timestamps in the container's local time, which Supervisor sets to HA's
+    timezone, so a naive value is read as HA local time (not UTC — that put
+    last_sync 2h in the future on an IST box).
     """
     if not value:
         return None
@@ -92,7 +93,7 @@ def _parse_ts(value: str | None) -> datetime.datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
+        dt = dt.replace(tzinfo=dt_util.get_default_time_zone())
     return dt
 
 

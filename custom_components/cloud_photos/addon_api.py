@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import aiohttp
 import async_timeout
@@ -53,9 +53,18 @@ class AddonUnreachable(RuntimeError):
 class AddonAPI:
     """Tiny REST client for the Cloud Photos add-on."""
 
-    def __init__(self, session: aiohttp.ClientSession, hostname: str | None = None):
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        hostname: str | None = None,
+        rediscover: Callable[[], Awaitable[str | None]] | None = None,
+    ):
         self._session = session
         self._base_url: str | None = None
+        # Asks Supervisor for the add-on's current hostname. The hostname is
+        # derived from the slug, so it changes when the add-on is reinstalled
+        # from another repo (local_cloud_photos -> <hash>_cloud_photos).
+        self._rediscover = rediscover
         if hostname:
             self._base_url = f"http://{hostname}:{ADDON_PORT}"
 
@@ -85,31 +94,50 @@ class AddonAPI:
             f"(tried: {', '.join(_HOST_CANDIDATES)}). Last error: {last_err}"
         )
 
+    async def _refresh_host(self) -> None:
+        """Drop the cached base URL, re-asking Supervisor for the hostname."""
+        hostname = None
+        if self._rediscover:
+            try:
+                hostname = await self._rediscover()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("cloud_photos rediscovery failed: %s", err)
+        new = f"http://{hostname}:{ADDON_PORT}" if hostname else None
+        if new != self._base_url:
+            _LOGGER.info("cloud_photos add-on address: %s -> %s",
+                         self._base_url, new or "(probing candidates)")
+        self._base_url = new
+
+    async def _request(self, method: str, path: str) -> dict[str, Any]:
+        """Send a request; on a connection failure re-resolve the add-on once."""
+        for attempt in range(2):
+            base = await self._resolve()
+            try:
+                async with async_timeout.timeout(DEFAULT_TIMEOUT):
+                    async with self._session.request(method, f"{base}{path}") as resp:
+                        # 202 accepted (job started), 429 busy (existing job running)
+                        if resp.status not in (200, 202, 429):
+                            resp.raise_for_status()
+                        try:
+                            return await resp.json()
+                        except aiohttp.ContentTypeError:
+                            return {"status": "ok"}
+            except aiohttp.ClientResponseError:
+                raise  # the add-on answered; its address is fine
+            except (aiohttp.ClientError, OSError, TimeoutError):
+                if attempt:
+                    raise
+                await self._refresh_host()
+        raise AssertionError("unreachable")
+
     async def health(self) -> dict[str, Any]:
-        base = await self._resolve()
-        async with async_timeout.timeout(DEFAULT_TIMEOUT):
-            async with self._session.get(f"{base}/health") as resp:
-                resp.raise_for_status()
-                return await resp.json()
+        return await self._request("GET", "/health")
 
     async def last_sync(self) -> dict[str, Any]:
-        base = await self._resolve()
-        async with async_timeout.timeout(DEFAULT_TIMEOUT):
-            async with self._session.get(f"{base}/last-sync") as resp:
-                resp.raise_for_status()
-                return await resp.json()
+        return await self._request("GET", "/last-sync")
 
     async def _post(self, path: str) -> dict[str, Any]:
-        base = await self._resolve()
-        async with async_timeout.timeout(DEFAULT_TIMEOUT):
-            async with self._session.post(f"{base}{path}") as resp:
-                # 202 accepted (job started), 429 busy (existing job running)
-                if resp.status not in (200, 202, 429):
-                    resp.raise_for_status()
-                try:
-                    return await resp.json()
-                except aiohttp.ContentTypeError:
-                    return {"status": "ok"}
+        return await self._request("POST", path)
 
     async def sync(self) -> dict[str, Any]:
         return await self._post("/sync")

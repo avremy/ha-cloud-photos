@@ -1,5 +1,5 @@
 name: Cloud Photos
-version: "0.4.3"
+version: "0.4.4"
 slug: cloud_photos
 description: Sync photos from one or more cloud accounts (iCloud today, more planned) and serve them mixed together as a Home Assistant slideshow + gallery.
 arch:
