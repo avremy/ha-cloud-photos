@@ -1,6 +1,10 @@
 ARG BUILD_FROM
 FROM $BUILD_FROM
 
+# Supervisor sets BUILD_VERSION from config.yaml `version`; read by cloud_photos.__version__.
+ARG BUILD_VERSION
+ENV CLOUD_PHOTOS_VERSION=$BUILD_VERSION
+
 # Build deps for pillow-heif (libheif needs C compiler); curl/jq/tzdata for
 # shell scripts (update_all.sh in particular); git for pip-installing from source.
 RUN apk add --no-cache \

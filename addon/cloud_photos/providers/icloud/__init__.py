@@ -79,6 +79,29 @@ def session_expiry(cookie_dir, username):
     return max(found) if found else None
 
 
+def _move_aside_expired_session(cookie_dir, username, log):
+    """Move an expired session's cookie + session files to `*.expired`.
+
+    Apple refuses signin/init with 400 / -900007 when it carries the stale
+    cookies of a lapsed session (seen 2026-12, icloudpd 1.36.2); a sign-in
+    from an empty cookie jar goes through. Only touches an expired session —
+    a still-valid one is left alone so icloudpd can reuse it.
+    """
+    expires = session_expiry(cookie_dir, username)
+    if not expires or expires > datetime.datetime.now(datetime.timezone.utc):
+        return
+    base = _cookie_file(cookie_dir, username)
+    for path in (base, base + ".session"):
+        if os.path.exists(path):
+            try:
+                os.replace(path, path + ".expired")
+            except OSError as e:
+                log(f"[auth] could not move aside {os.path.basename(path)}: {e}")
+                return
+    log(f"[auth] session expired {expires:%Y-%m-%d %H:%M} UTC — "
+        f"moved old cookies to *.expired, signing in fresh")
+
+
 def icloudpd_webui_alive():
     """Quick TCP probe to see if icloudpd's :8080 is up."""
     import socket
@@ -210,6 +233,7 @@ def start_auth(account, photos_root, cookie_dir, log, on_done=None):
         AUTH.state = "starting"
         AUTH.started_at = time.time()
         os.makedirs(cookie_dir, exist_ok=True)
+        _move_aside_expired_session(cookie_dir, u, log)
         slideshow_dir = account.photos_dir(photos_root)
         os.makedirs(slideshow_dir, exist_ok=True)
         # We do --auth-only so icloudpd just authenticates and exits; we then
