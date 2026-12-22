@@ -9,19 +9,17 @@ RUN apk add --no-cache \
     && apk add --no-cache --virtual .build-deps \
         gcc musl-dev python3-dev libheif-dev libjpeg-turbo-dev zlib-dev linux-headers \
     # Install icloudpd from SOURCE (not the pip-bundled binary) so the
-    # pyicloud_ipd library is patchable. Pin to v1.32.2 tag for reproducibility.
+    # pyicloud_ipd library is patchable. Pin to v1.36.2 tag for reproducibility
+    # (1.36.2 adds X-Apple-Frame-Id; without it Apple 503s sign-in since Dec 2026, #1557).
     && pip3 install --no-cache-dir --break-system-packages \
-        "icloudpd @ git+https://github.com/icloud-photos-downloader/icloud_photos_downloader.git@v1.32.2" \
+        "icloudpd @ git+https://github.com/icloud-photos-downloader/icloud_photos_downloader.git@v1.36.2" \
         Pillow \
         pillow-heif \
     && apk del .build-deps
 
-# The pip-from-git install of icloudpd omits the web server package data
-# (server/templates and server/static), so the MFA web UI 500s with
-# TemplateNotFound. Restore them from the v1.32.2 source tree.
-COPY icloudpd_server/ /usr/lib/python3.12/site-packages/icloudpd/server/
+# Web UI templates/static now ship with the pip-from-git install (fixed upstream in 1.35.0).
 
-# Apply PR #1325 patch to pyicloud_ipd/sms.py
+# Apply PR #1325 patch to pyicloud_ipd/sms.py (no-op on >=1.36: already upstream)
 COPY cloud_photos/providers/icloud/patch_sms.py /tmp/patch_sms.py
 RUN python3 /tmp/patch_sms.py && rm /tmp/patch_sms.py
 
