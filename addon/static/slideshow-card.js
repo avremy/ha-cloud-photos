@@ -321,6 +321,10 @@ class SlideshowCard extends HTMLElement {
     return { image_list_url: '/local/cloud_photos/_image_list.json', interval: 8, return_path: '/dashboard-test/0' };
   }
 }
-customElements.define('slideshow-card', SlideshowCard);
-window.customCards = window.customCards || [];
-window.customCards.push({ type: 'slideshow-card', name: 'Slideshow Card', description: 'Fullscreen photo slideshow with controls.' });
+// The script can be loaded twice (e.g. an old manual Lovelace resource plus the
+// integration's extra JS URL); a second define() throws, so register only once.
+if (!customElements.get('slideshow-card')) {
+  customElements.define('slideshow-card', SlideshowCard);
+  window.customCards = window.customCards || [];
+  window.customCards.push({ type: 'slideshow-card', name: 'Slideshow Card', description: 'Fullscreen photo slideshow with controls.' });
+}
